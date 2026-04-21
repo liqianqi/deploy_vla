@@ -1,0 +1,11 @@
+# 默认忽略仓库里一切 (含子目录), 再逐个白名单放行想推的文件.
+# 注意: 只匹配仓库根, 子目录里的文件/目录整块被忽略, 不会被 traverse.
+/*
+
+# 白名单: 要推到 GitHub 的文件
+!/.gitignore
+!/requirements.txt
+!/requirements.freeze.txt
+!/deploy_runtime.py
+!/plot_trajectory.py
+!/infer_quantized.py

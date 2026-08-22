@@ -4,7 +4,7 @@ deploy_runtime.py
 车载实时部署: 图像 + 指令 → OpenVLA → EE delta → IK → Robstride CAN → EL-A3 机械臂。
 
 三线程结构: 
-    camera_thread    —— RealSense D430, 30Hz 采彩色帧, 写入 LatestFrame
+    camera_thread    —— RealSense D430 + 末端 USB 相机, 30Hz 采彩色帧, 水平拼接后写入 LatestFrame
     inference_thread —— 异步跑 OpenVLA, 写入 LatestAction
     control_thread   —— 固定 30Hz 控制环, 从最新 action 生成 waypoint, IK, CAN 下发
 
@@ -15,9 +15,14 @@ action 约定 (和训练数据必须一致):
         第 7 维: 夹爪目标 (绝对, 0 = 开, 1 = 合)
     DT_INF_EFFECTIVE: 训练数据两帧之间的时间间隔 (秒), 不是实际推理延迟
 
+图像约定 (和训练数据必须一致):
+    - 两路相机: RealSense (主视角) + 末端 USB (腕视角), 各 640x480
+    - 各自独立 resize 到 224x224, 再各缩半宽成 112x224, 水平拼接为 224x224
+    - 和训练时 _maybe_concat_images() 流程完全一致 (先各自 resize 再拼, 避免拉伸变形)
+
 硬件:
     机械臂 : EL-A3 (6 个 Robstride rs-00, 1 CAN 总线)
-    相机   : Intel RealSense D430 (pyrealsense2)
+    相机   : Intel RealSense D430 (pyrealsense2) + 末端 UVC USB 相机 (opencv-python)
     夹爪   : 第 7 个 Robstride 通道 (可换, 见 RobstrideGripper)
 
 典型用法:
@@ -27,7 +32,8 @@ action 约定 (和训练数据必须一致):
         --instruction "pick up the red cup" \
         --unnorm_key ela3_dataset \
         --can_channel can0 \
-        --urdf_path ./EL-A3/EL-A3.urdf
+        --urdf_path ./EL-A3/EL-A3.urdf \
+        --usb_device 0     # /dev/video0; 用 v4l2-ctl --list-devices 确认末端相机
 """
 
 import argparse
@@ -48,8 +54,9 @@ CAMERA_HZ            = 30
 CONTROL_HZ           = 30
 DT_CTRL              = 1.0 / CONTROL_HZ
 
-# 训练数据采样周期 (秒). 对 `ela3_dataset` 要回到 hdf5_to_rlds.py 里确认.
-DT_INF_EFFECTIVE     = 0.1
+# 训练数据采样周期 (秒). 数据采集 teleop_record.py 默认 hz=5.0, 即 0.2s.
+# 如果你采集时改了 --hz 参数, 这里也要对应改.
+DT_INF_EFFECTIVE     = 0.2
 
 # 单控制周期安全上限 (防模型飞出去)
 MAX_STEP_M           = 0.01        # 平移 1cm / tick
@@ -60,13 +67,27 @@ MAX_STEP_RAD         = 0.05        # 旋转 ~2.8° / tick
 ACTION_MAX_DXYZ      = 0.15        # 米
 ACTION_MAX_DRPY      = 0.60        # 弧度
 
+# Temporal Ensemble: 用指数移动平均平滑 action, 防止模型从"静止"突变到"大动作".
+ACTION_EMA_ALPHA     = 0.6         # 新 action 权重 (0~1, 越大越跟随新 action)
+
+# 卡住检测 + 自动微扰: 训练数据开头有静止帧, 模型学到了"静止画面→零动作"的模式,
+# 部署时会锁死在零. 当连续 N 步输出都低于阈值, 叠加一个小的探索性位移, 打破死循环.
+STUCK_THRESHOLD_DXYZ = 0.0005      # 米, 低于此视为"模型在输出零"
+STUCK_WINDOW         = 8           # 连续多少步低于阈值触发微扰
+NUDGE_MAGNITUDE_XYZ  = 0.008      # 微扰位移幅度 (米), 约训练数据 action std 的 1/3
+NUDGE_MAGNITUDE_RPY  = 0.02       # 微扰姿态幅度 (rad)
+
 # 夹爪阈值 (绝对目标 > 阈值 → 合)
 GRIPPER_CLOSE_TH     = 0.5
 
-# 欧拉角顺序, 必须和训练数据一致
-EULER_ORDER          = "xyz"
+# 欧拉角顺序, 必须和训练数据一致 (数据采集用的是 ZYX: Rz @ Ry @ Rx)
+EULER_ORDER          = "zyx"
 
-# OpenVLA 输入分辨率 (processor 会再做一次 resize, 这里先裁成正方形)
+# 相机原始图像尺寸
+CAM_WIDTH            = 640
+CAM_HEIGHT           = 480
+# 训练时 RLDS pipeline 把每路相机图各自 resize 到 (224, 224), 再各缩半宽 (112, 224) 水平拼接为
+# (224, 224) 输出. 部署端 DualCamera 必须完全复现此流程.
 VLA_IMG_SIZE         = 224
 
 
@@ -78,6 +99,10 @@ class EEPose:
     """末端位姿. R 用 3x3 旋转矩阵存, 避免欧拉角奇异问题."""
     xyz: np.ndarray                 # shape (3,), 米
     R:   np.ndarray                 # shape (3, 3)
+
+
+class RobotStateReadError(RuntimeError):
+    """Raised when the current robot state cannot be trusted."""
 
 
 @dataclasses.dataclass
@@ -160,41 +185,71 @@ _AXIS_FN = {"x": _Rx, "y": _Ry, "z": _Rz}
 def euler_to_rotmat(rpy: np.ndarray, order: str = EULER_ORDER) -> np.ndarray:
     """
     欧拉角 (rad) → 3x3 旋转矩阵.
-    约定: intrinsic rotations, 顺序为 order[0] → order[1] → order[2],
-    合成为 R = R_{order[0]} @ R_{order[1]} @ R_{order[2]} (每一步对 body 轴旋转).
-    这是 scipy 'XYZ' intrinsic 的约定, 和 OpenVLA 训练数据常用一致.
+
+    rpy = [roll, pitch, yaw] 是约定的输入格式 (和数据采集一致).
+
+    order='zyx' (数据采集约定):
+        R = Rz(yaw) @ Ry(pitch) @ Rx(roll)
+        这是 URDF / forward_kinematics.py 里的 _rpy_to_matrix 的约定.
+
+    order='xyz' (旧约定, 保留兼容):
+        R = Rx(roll) @ Ry(pitch) @ Rz(yaw)
     """
-    a0, a1, a2 = float(rpy[0]), float(rpy[1]), float(rpy[2])
-    R0 = _AXIS_FN[order[0]](a0)
-    R1 = _AXIS_FN[order[1]](a1)
-    R2 = _AXIS_FN[order[2]](a2)
-    return R0 @ R1 @ R2
+    roll, pitch, yaw = float(rpy[0]), float(rpy[1]), float(rpy[2])
+
+    if order == "zyx":
+        # R = Rz(yaw) @ Ry(pitch) @ Rx(roll)
+        return _Rz(yaw) @ _Ry(pitch) @ _Rx(roll)
+    elif order == "xyz":
+        # R = Rx(roll) @ Ry(pitch) @ Rz(yaw)
+        return _Rx(roll) @ _Ry(pitch) @ _Rz(yaw)
+    else:
+        raise NotImplementedError(f"euler_to_rotmat order={order} 尚未实现")
 
 
 def rotmat_to_euler(R_mat: np.ndarray, order: str = EULER_ORDER) -> np.ndarray:
     """
     3x3 旋转矩阵 → 欧拉角 (rad).
-    当前只实现 order=='xyz' 的 intrinsic XYZ (最常见场景).
-    其它 order 要用就扩展.
+    支持 'xyz' (intrinsic XYZ) 和 'zyx' (intrinsic ZYX, URDF/数据采集常用).
     """
-    if order != "xyz":
-        raise NotImplementedError(f"rotmat_to_euler order={order} 尚未实现, 需要时按需添加")
     R = np.asarray(R_mat, dtype=np.float64)
-    # R = Rx(a) @ Ry(b) @ Rz(c)
-    # => R[0,2] = sin(b); R[0,0] = cos(b)*cos(c); R[0,1] = -cos(b)*sin(c)
-    #    R[1,2] = -sin(a)*cos(b); R[2,2] = cos(a)*cos(b)
-    sy = R[0, 2]
-    sy = float(np.clip(sy, -1.0, 1.0))
-    b = math.asin(sy)
-    cy = math.cos(b)
-    if abs(cy) > 1e-6:
-        a = math.atan2(-R[1, 2], R[2, 2])
-        c = math.atan2(-R[0, 1], R[0, 0])
+
+    if order == "xyz":
+        # R = Rx(a) @ Ry(b) @ Rz(c)
+        # => R[0,2] = sin(b); R[0,0] = cos(b)*cos(c); R[0,1] = -cos(b)*sin(c)
+        #    R[1,2] = -sin(a)*cos(b); R[2,2] = cos(a)*cos(b)
+        sy = R[0, 2]
+        sy = float(np.clip(sy, -1.0, 1.0))
+        b = math.asin(sy)
+        cy = math.cos(b)
+        if abs(cy) > 1e-6:
+            a = math.atan2(-R[1, 2], R[2, 2])
+            c = math.atan2(-R[0, 1], R[0, 0])
+        else:
+            a = 0.0
+            c = math.atan2(R[1, 0], R[1, 1])
+        return np.array([a, b, c], dtype=np.float64)
+
+    elif order == "zyx":
+        # R = Rz(yaw) @ Ry(pitch) @ Rx(roll)
+        # 这是数据采集 forward_kinematics.py 里的约定.
+        # R[2,0] = -sin(pitch); R[0,0] = cos(yaw)*cos(pitch); R[1,0] = sin(yaw)*cos(pitch)
+        # R[2,1] = cos(pitch)*sin(roll); R[2,2] = cos(pitch)*cos(roll)
+        sy = -R[2, 0]
+        sy = float(np.clip(sy, -1.0, 1.0))
+        pitch = math.asin(sy)
+        cy = math.cos(pitch)
+        if abs(cy) > 1e-6:
+            roll = math.atan2(R[2, 1], R[2, 2])
+            yaw = math.atan2(R[1, 0], R[0, 0])
+        else:
+            # gimbal lock
+            roll = math.atan2(-R[1, 2], R[1, 1])
+            yaw = 0.0
+        return np.array([roll, pitch, yaw], dtype=np.float64)
+
     else:
-        # gimbal lock: 把 a 放 0, c 吸收全部 yaw
-        a = 0.0
-        c = math.atan2(R[1, 0], R[1, 1])
-    return np.array([a, b, c], dtype=np.float64)
+        raise NotImplementedError(f"rotmat_to_euler order={order} 尚未实现")
 
 
 def compose_rotation(R_cur: np.ndarray, delta_rpy: np.ndarray, frame: str = "base") -> np.ndarray:
@@ -358,20 +413,18 @@ class RobotInterface:
 class RealSenseD430Camera(CameraInterface):
     """
     Intel RealSense D430 / D435 等 D400 系列. 只取彩色流.
-    默认 640x480 @ 30FPS, 中心方形裁剪后 resize 到 VLA_IMG_SIZE.
+    默认 640x480 @ 30FPS, 直接返回原始图像 (和训练数据采集一致).
     """
 
     def __init__(
         self,
-        width: int = 640,
-        height: int = 480,
+        width: int = CAM_WIDTH,
+        height: int = CAM_HEIGHT,
         fps: int = 30,
         serial: Optional[str] = None,
-        target_size: int = VLA_IMG_SIZE,
     ) -> None:
         import pyrealsense2 as rs      # 延迟导入, 方便单测
         self._rs = rs
-        self.target_size = target_size
 
         self.pipeline = rs.pipeline()
         config = rs.config()
@@ -392,17 +445,7 @@ class RealSenseD430Camera(CameraInterface):
         img = np.asanyarray(color.get_data())  # uint8, (H, W, 3), RGB
         ts_ms = color.get_timestamp()          # 单位毫秒
         ts = ts_ms * 1e-3 if ts_ms else time.time()
-
-        # 中心方形裁剪 + resize 到正方形. 避免 processor 拉伸改变物体比例.
-        h, w = img.shape[:2]
-        s = min(h, w)
-        y0 = (h - s) // 2
-        x0 = (w - s) // 2
-        img = img[y0:y0 + s, x0:x0 + s]
-        if s != self.target_size:
-            img = np.asarray(
-                Image.fromarray(img).resize((self.target_size, self.target_size), Image.BILINEAR)
-            )
+        # 不做任何 crop/resize, 和训练数据采集保持一致
         return img, ts
 
     def close(self) -> None:
@@ -410,6 +453,137 @@ class RealSenseD430Camera(CameraInterface):
             self.pipeline.stop()
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# 5b. 末端 USB 相机 (OpenCV / V4L2)
+# ---------------------------------------------------------------------------
+class USBCamera(CameraInterface):
+    """
+    通用 USB UVC 摄像头 (装在机械臂末端), 通过 OpenCV V4L2 后端抓帧.
+
+    - 优先用 MJPG fourcc, 否则 30Hz @ 640x480 走 YUYV 在 USB2.0 上吃不下带宽,
+      可能掉到 ~10fps. MJPG 大多数 UVC 相机都支持, 解码由 cv2 完成.
+    - 给个 warmup 让自动曝光稳下来.
+    - 输出 RGB uint8, 直接返回原始尺寸 (和训练数据采集一致).
+    """
+
+    def __init__(
+        self,
+        device: int = 0,
+        width: int = CAM_WIDTH,
+        height: int = CAM_HEIGHT,
+        fps: int = 30,
+        fourcc: str = "MJPG",
+    ) -> None:
+        import cv2
+        self._cv2 = cv2
+
+        # 先用 V4L2 后端, 不行回落到默认 (Windows / 不带 v4l2 的环境)
+        cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            cap = cv2.VideoCapture(device)
+        if not cap.isOpened():
+            raise RuntimeError(f"USB 相机打不开: device={device}. "
+                               f"用 `v4l2-ctl --list-devices` 确认设备号, 或检查权限 (用户加入 video 组).")
+
+        # CAP_PROP_FOURCC 必须在设 size/fps 之前才能生效 (V4L2 后端 quirk)
+        if fourcc:
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH,  width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        cap.set(cv2.CAP_PROP_FPS,          fps)
+        # 缓冲区压到 1, 避免抓到老帧 (V4L2 默认 4 帧, 会导致 ~130ms 延迟)
+        try:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            pass
+
+        self.cap = cap
+
+        # 丢前 5 帧, 等自动曝光稳定
+        for _ in range(5):
+            self.cap.read()
+
+    def read(self) -> Tuple[np.ndarray, float]:
+        ok, bgr = self.cap.read()
+        if not ok or bgr is None:
+            raise RuntimeError("USB 相机丢帧")
+        ts = time.time()
+        rgb = self._cv2.cvtColor(bgr, self._cv2.COLOR_BGR2RGB)
+        # 不做任何 crop/resize, 和训练数据采集保持一致
+        return rgb, ts
+
+    def close(self) -> None:
+        try:
+            self.cap.release()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 5c. 双相机包装: 水平拼接 (RealSense 主视角 + 末端 USB 腕视角)
+# ---------------------------------------------------------------------------
+class DualCamera(CameraInterface):
+    """
+    把两个 CameraInterface 采集到的 RGB 帧按训练流程拼接.
+
+    远程训练代码 /home/ubuntu/Simulation/openvla/.../datasets.py 的 _maybe_concat_images:
+        1. primary 和 wrist 保持原始高度 h
+        2. 各自 resize 到 (primary.width // 2, h)
+        3. 水平拼接回 (primary.width, h)
+
+    对 640x480 采集帧来说, 训练输入是:
+        RealSense 640x480 -> 320x480
+        USB       640x480 -> 320x480
+        concat             -> 640x480
+
+    后续 resize/crop 交给 OpenVLA processor, 不在部署端提前拉伸到 224x224,
+    否则会改变训练时的画面比例和物体形状.
+
+    约定 (和训练对齐):
+        - 默认: RealSense (primary) 在左, USB (secondary/wrist) 在右.
+        - swap=True 时反过来.
+    """
+
+    def __init__(
+        self,
+        primary: CameraInterface,
+        secondary: CameraInterface,
+        swap: bool = False,
+    ) -> None:
+        self.primary   = primary
+        self.secondary = secondary
+        self.swap      = bool(swap)
+
+    def read(self) -> Tuple[np.ndarray, float]:
+        rgb_p, ts_p = self.primary.read()
+        rgb_s, ts_s = self.secondary.read()
+
+        img_p = Image.fromarray(rgb_p).convert("RGB")
+        img_s = Image.fromarray(rgb_s).convert("RGB")
+
+        h = img_p.height
+        half_w = img_p.width // 2
+        img_p_half = img_p.resize((half_w, h), Image.LANCZOS)
+        img_s_half = img_s.resize((half_w, h), Image.LANCZOS)
+
+        combined = Image.new("RGB", (half_w * 2, h))
+        if self.swap:
+            combined.paste(img_s_half, (0, 0))
+            combined.paste(img_p_half, (half_w, 0))
+        else:
+            combined.paste(img_p_half, (0, 0))
+            combined.paste(img_s_half, (half_w, 0))
+
+        return np.array(combined), max(ts_p, ts_s)
+
+    def close(self) -> None:
+        for c in (self.primary, self.secondary):
+            try:
+                c.close()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -493,12 +667,27 @@ class ElA3RobstrideRobot(RobotInterface):
         kd: float = 2.0,
         bitrate: int = 1000000,
         end_link_vector: Tuple[float, float, float] = (0.0, 0.0, 0.0755),
+        position_only_ik: bool = False,
+        servo_feedforward_torques: Optional[List[float]] = None,
+        gripper_current_limit: Optional[float] = 0.5,
+        gripper_torque_limit: Optional[float] = 0.6,
     ) -> None:
-        from Python_Sample.robstride_dynamics import RobstrideBus, Motor
+        from Python_Sample.robstride_dynamics import RobstrideBus, Motor, ParameterType
         from ikpy.chain import Chain                # noqa: F401  (延迟导入, 单测无依赖更友好)
 
         self.kp = kp
         self.kd = kd
+        # 重力矩前馈 (URDF 坐标系, write_operation_frame 会按 calibration 折算方向)。
+        # PD 不再需要用位置误差换取抗重力力矩, 消除负载下的跟踪下垂。
+        if servo_feedforward_torques is not None:
+            ff = np.asarray(servo_feedforward_torques, dtype=np.float64)
+            if ff.shape[0] != len(self.MOTOR_NAMES):
+                raise ValueError(f"servo_feedforward_torques 需要 {len(self.MOTOR_NAMES)} 个值, 收到 {ff}")
+            self.servo_ff = ff
+        else:
+            self.servo_ff = np.zeros(len(self.MOTOR_NAMES), dtype=np.float64)
+        self.position_only_ik = bool(position_only_ik)
+        self._measured_position_param = ParameterType.MEASURED_POSITION
 
         # --- 1) 标定字典 ---
         # 用户可以只覆盖部分 key, 其它保留默认 (方便逐轴示教)
@@ -522,34 +711,51 @@ class ElA3RobstrideRobot(RobotInterface):
             calibration=cal,
             bitrate=bitrate,
         )
-        self.bus.connect()
+        self.bus.connect(handshake=False)
 
-        # 上电清状态: 先 disable (清残留 fault latch) → 等驱动器稳定 → 再 enable.
-        # 否则上次异常退出留的 fault 位不会自动清, 这次 enable 完立刻打 fault.
+        # 上电清状态: disable → enable 循环清残留 fault latch.
+        # Robstride 电机的 "position safety" fault 在 disable 时清除,
+        # 但如果位置仍超范围, re-enable 后可能再次触发.
+        # 因此做两轮: 第一轮 disable 清 fault, 第二轮 enable 启动.
+        # 两轮之间留足时间让驱动器 MCU 完成状态机切换.
         time.sleep(0.3)
         for name in motors:
             try:
-                self.bus.disable(name)
-            except Exception as e:
-                print(f"[ROBOT] WARN: 预 disable {name} 失败 (可忽略): {e}")
+                self.bus.disable(name, wait=False)
+            except Exception:
+                pass
             time.sleep(0.02)
 
-        time.sleep(0.1)
+        time.sleep(0.3)
+        # 再次 disable (双保险清 fault latch). receive_status_frame 会按电机 ID 过滤,
+        # 不再每轴强制 flush, 避免总线持续有状态帧时误判为洪泛.
+        for name in motors:
+            try:
+                self.bus.disable(name, wait=False)
+            except Exception:
+                pass
+            time.sleep(0.02)
+
+        time.sleep(0.2)
+        self.bus._flush_rx_buffer()
         failed_motors = []
         for name in motors:
             try:
-                self.bus.enable(name)
+                self.bus.enable(name, wait=False)
             except Exception as e:
-                print(f"[ROBOT] ERROR: enable {name} 失败: {e}")
-                failed_motors.append(name)
+                print(f"[ROBOT] WARN: enable {name} 第一次失败 ({e}), 重试...")
+                time.sleep(0.1)
+                try:
+                    self.bus.enable(name, wait=False)
+                except Exception as e2:
+                    print(f"[ROBOT] ERROR: enable {name} 重试仍失败: {e2}")
+                    failed_motors.append(name)
             time.sleep(0.02)
         if failed_motors:
-            raise RuntimeError(
-                f"电机 {failed_motors} 启用失败. 常见原因:\n"
-                f"  1) 驱动器 fault 需要 24V 断电复位;\n"
-                f"  2) 机械限位上, 手动拨到中段再试;\n"
-                f"  3) CAN 总线上另一颗电机占用 ID, scan_channel 确认.\n"
-                f"具体 FAULT/WARNING 位看上面一行打印."
+            print(
+                f"[ROBOT] WARNING: 电机 {failed_motors} 启用失败, 将继续运行但这些关节可能异常.\n"
+                f"  常见原因: 驱动器 fault 需要 24V 断电复位; 或机械限位.\n"
+                f"  建议: 手动将机械臂拨到关节中段后重试."
             )
 
         # --- 3) 运动学链 (ikpy) ---
@@ -582,9 +788,21 @@ class ElA3RobstrideRobot(RobotInterface):
             self.gripper = RobstrideGripper(
                 self.bus, "gripper", gripper_open_rad, gripper_close_rad, kp=20.0, kd=1.0,
             )
+            if gripper_torque_limit is not None:
+                try:
+                    self.bus.write("gripper", ParameterType.TORQUE_LIMIT, float(gripper_torque_limit))
+                    self._gripper_torque_limit_set = True
+                    print(f"[ROBOT] gripper torque limit = {float(gripper_torque_limit):.2f} N·m")
+                except Exception as e:
+                    print(f"[ROBOT] WARN: 写入夹爪力矩上限失败: {e}")
 
-        # 缓存最近一次关节角 (URDF 坐标系下, 经过 calibration 还原), 给 IK 做 warm-start
-        self._joint_state = np.zeros(len(self.MOTOR_NAMES), dtype=np.float64)
+        # 命令角和测量角必须分开: 读反馈时若把测量值写回电机, 会把刚下发的目标拽回原地。
+        self._joint_cmd = np.zeros(len(self.MOTOR_NAMES), dtype=np.float64)
+        self._joint_meas = np.zeros(len(self.MOTOR_NAMES), dtype=np.float64)
+        self._joint_state = self._joint_meas  # 兼容旧代码: 表示最近一次测量
+        self._joint_state_has_command = False
+        self._refresh_fault_printed: set = set()
+        self._last_refresh_ok = False
         self._refresh_joint_state()
 
     # --- joint <-> ikpy 全链 向量转换 ------------------------------------
@@ -607,22 +825,37 @@ class ElA3RobstrideRobot(RobotInterface):
         return out
 
     def _refresh_joint_state(self) -> None:
-        # 读 6 个电机的反馈位置. Robstride 的 OPERATION_STATUS 是 "发即回",
-        # write_operation_frame(kp=0, kd=0) 触发一次回报, read_operation_frame 收.
-        # 这里拿到的 pos 已经被 RobstrideBus 按 calibration 还原到 URDF 坐标系.
-        # 单颗电机 fault 时, 保留旧值, 控制环继续, 避免整条线程挂掉.
+        # 读 6 个电机的反馈位置。控制期间不能发 kp=0/kd=0 的 MIT 探测帧，
+        # 否则会短暂零力矩释放。已有保持/控制目标后, 重发的是命令角 _joint_cmd,
+        # 读到的测量角只写入 _joint_meas, 绝不把测量值当成下一帧目标。
+        ok = True
         for i, name in enumerate(self.MOTOR_NAMES):
             try:
-                self.bus.write_operation_frame(name, self._joint_state[i], kp=0.0, kd=0.0)
-                pos, _, _, _ = self.bus.read_operation_frame(name)
-                self._joint_state[i] = pos
+                if self._joint_state_has_command:
+                    self.bus.write_operation_frame(name, float(self._joint_cmd[i]), self.kp, self.kd,
+                                                   torque=float(self.servo_ff[i]))
+                    pos, _, _, _ = self.bus.read_operation_frame(name)
+                else:
+                    pos = float(self.bus.read(name, self._measured_position_param))
+                    if self.bus.calibration:
+                        calibration = self.bus.calibration[name]
+                        pos = (pos - calibration["homing_offset"]) * calibration["direction"]
+                self._joint_meas[i] = pos
+                self._refresh_fault_printed.discard(name)
             except Exception as e:
-                print(f"[ROBOT] WARN: 读 {name} 失败, 保留上次值 {self._joint_state[i]:+.4f}. {e}")
+                ok = False
+                if name not in self._refresh_fault_printed:
+                    print(f"[ROBOT] WARN: 读 {name} 失败, 保留上次值 {self._joint_meas[i]:+.4f}. {e}")
+                    self._refresh_fault_printed.add(name)
+        self._joint_state = self._joint_meas
+        self._last_refresh_ok = ok
 
     # ------------- RobotInterface 实现 -----------------------------------
     def get_ee_pose(self) -> EEPose:
         self._refresh_joint_state()
-        q = self._safe_clip_initial(self._joint_state)
+        if not self._last_refresh_ok:
+            raise RobotStateReadError("当前关节反馈读取失败，跳过本次基于旧位姿的 delta 叠加")
+        q = self._safe_clip_initial(self._joint_meas)
         T = self.chain.forward_kinematics(self._joints_to_full(q))
         return EEPose(xyz=np.asarray(T[:3, 3], dtype=np.float64),
                       R=np.asarray(T[:3, :3], dtype=np.float64))
@@ -635,18 +868,23 @@ class ElA3RobstrideRobot(RobotInterface):
 
         # 把当前关节角先钳到 URDF 限位内 (留 1e-4 rad epsilon 防浮点边界)
         # 再转成 ikpy 全链向量, 否则 scipy.least_squares 会 "Initial guess outside bounds".
-        q_clamped = self._safe_clip_initial(self._joint_state)
+        q_clamped = self._safe_clip_initial(self._joint_cmd if self._joint_state_has_command else self._joint_meas)
         full_init = self._joints_to_full(q_clamped)
 
-        try:
-            full_sol = self.chain.inverse_kinematics_frame(
-                target, initial_position=full_init, orientation_mode="all",
-            )
-        except Exception:
-            # 姿态不可达时退化成只匹配位置, 至少不丢步
+        if self.position_only_ik:
             full_sol = self.chain.inverse_kinematics(
                 target_position=xyz, initial_position=full_init,
             )
+        else:
+            try:
+                full_sol = self.chain.inverse_kinematics_frame(
+                    target, initial_position=full_init, orientation_mode="all",
+                )
+            except Exception:
+                # 姿态不可达时退化成只匹配位置, 至少不丢步
+                full_sol = self.chain.inverse_kinematics(
+                    target_position=xyz, initial_position=full_init,
+                )
         q_sol = self._full_to_joints(full_sol)
 
         # 限位保护 (URDF limits). 超限就钳制到合法区间.
@@ -654,9 +892,30 @@ class ElA3RobstrideRobot(RobotInterface):
 
         # 下发 MIT 帧. 一次 tick 6 帧 CAN, 1Mbps 下约 500us 级够用.
         # 这里传入的 q 是 URDF 坐标系的, RobstrideBus 会按 calibration 折算到电机原始角.
-        for name, q in zip(self.MOTOR_NAMES, q_sol):
-            self.bus.write_operation_frame(name, float(q), self.kp, self.kd)
-        self._joint_state = q_sol
+        for i, (name, q) in enumerate(zip(self.MOTOR_NAMES, q_sol)):
+            self.bus.write_operation_frame(name, float(q), self.kp, self.kd,
+                                           torque=float(self.servo_ff[i]))
+        self._joint_cmd = q_sol
+        self._joint_state_has_command = True
+
+    def get_joint_positions(self) -> np.ndarray:
+        """刷新并返回当前 6 个关节角 (URDF 坐标系, 经 calibration 还原), 与训练 joint_positions 同定义."""
+        self._refresh_joint_state()
+        if not self._last_refresh_ok:
+            raise RobotStateReadError("当前关节反馈读取失败，跳过本次关节空间控制")
+        return np.asarray(self._joint_meas, dtype=np.float64).copy()
+
+    def servo_joint(self, q_target: np.ndarray, duration: float = DT_CTRL) -> None:
+        """直接下发关节角目标 (绕过 IK). q_target 为 6 维 URDF 坐标系关节角, 会先做 URDF 限位 clip."""
+        q = np.asarray(q_target, dtype=np.float64).copy()
+        if q.shape[0] != len(self.MOTOR_NAMES):
+            raise ValueError(f"servo_joint 需要 {len(self.MOTOR_NAMES)} 维关节角, 收到 {q.shape}")
+        q = self._clip_to_limits(q)
+        for i, (name, qi) in enumerate(zip(self.MOTOR_NAMES, q)):
+            self.bus.write_operation_frame(name, float(qi), self.kp, self.kd,
+                                           torque=float(self.servo_ff[i]))
+        self._joint_cmd = q
+        self._joint_state_has_command = True
 
     def set_gripper(self, value: float) -> None:
         if self.gripper is not None:
@@ -722,7 +981,11 @@ class TrajectoryInterpolator:
         self.xyz_start = np.array(current_pose.xyz, dtype=np.float64)
         self.xyz_end   = self.xyz_start + delta_action[:3]
         self.R_start   = np.array(current_pose.R, dtype=np.float64)
-        self.R_end     = compose_rotation(self.R_start, delta_action[3:6], frame=self.frame)
+        # 数据采集时 delta_rpy = eef[t+1,3:6] - eef[t,3:6]，是欧拉角直接相减。
+        # 部署必须用相同的语义：欧拉角直接相加。
+        cur_rpy = rotmat_to_euler(self.R_start, EULER_ORDER)
+        new_rpy = cur_rpy + delta_action[3:6]
+        self.R_end     = euler_to_rotmat(new_rpy, EULER_ORDER)
         self.gripper   = float(delta_action[6])
         self.seg_t0    = t_now
         self.active    = True
@@ -763,8 +1026,11 @@ def inference_loop(
     latest_frame: LatestFrame, latest_action: LatestAction, stop: threading.Event,
     device: str = "cuda",
     logger: Optional[TrajectoryLogger] = None,
+    enable_nudge: bool = True,
 ) -> None:
     import torch
+    ema_action: Optional[np.ndarray] = None
+    stuck_counter = 0
     while not stop.is_set():
         with latest_frame.lock:
             img = latest_frame.img
@@ -789,13 +1055,35 @@ def inference_loop(
             action[3:6] *= (ACTION_MAX_DRPY / drpy_norm)
             print(f"[INF] action drpy {drpy_norm:.3f}rad 超限, 已缩放")
 
+        # 卡住检测: 模型连续输出近零 action → 叠加随机微扰打破死循环
+        if dxyz_norm < STUCK_THRESHOLD_DXYZ:
+            stuck_counter += 1
+        else:
+            stuck_counter = 0
+
+        if enable_nudge and stuck_counter >= STUCK_WINDOW:
+            # 只扰动 xyz 位置，不扰动旋转 (避免在万向锁区域引发姿态跳变)
+            nudge_xyz = np.random.uniform(-NUDGE_MAGNITUDE_XYZ, NUDGE_MAGNITUDE_XYZ, size=3)
+            action[:3] += nudge_xyz
+            if stuck_counter % STUCK_WINDOW == 0:
+                print(f"[INF] 检测到卡住 ({stuck_counter} 步), 施加微扰 "
+                      f"dxyz={np.linalg.norm(nudge_xyz):.4f}m")
+
+        # Temporal Ensemble (EMA): 平滑 action 输出, 防止突变.
+        if ema_action is None:
+            ema_action = action.copy()
+        else:
+            alpha = ACTION_EMA_ALPHA
+            ema_action[:6] = alpha * action[:6] + (1 - alpha) * ema_action[:6]
+            ema_action[6] = action[6]
+
         ts_now = time.perf_counter()
         with latest_action.lock:
-            latest_action.vec = action
+            latest_action.vec = ema_action.copy()
             latest_action.ts  = ts_now
             latest_action.inf_ms = inf_ms
         if logger is not None:
-            logger.log_action(ts_now, action)
+            logger.log_action(ts_now, ema_action.copy())
 
 
 def control_loop(
@@ -803,6 +1091,7 @@ def control_loop(
     latest_action: LatestAction, stop: threading.Event,
     debug: bool = False,
     logger: Optional[TrajectoryLogger] = None,
+    use_action_rotation: bool = True,
 ) -> None:
     last_applied_ts = -1.0
     # 自适应段长: 用 EMA 跟踪两次 action 到达间隔, 保证插值刚好铺满推理节拍,
@@ -831,7 +1120,16 @@ def control_loop(
                 # 段长取 max(训练 DT, 实际到达间隔), 防止插得太快产生大跃迁;
                 # 同时给 3 倍 DT 上限, 避免单次异常延迟把段拉得过长.
                 interp.seg_T = float(np.clip(ema_arrival, DT_INF_EFFECTIVE, 3 * DT_INF_EFFECTIVE))
-            interp.update(act_vec, robot.get_ee_pose(), t0)
+            try:
+                current_pose = robot.get_ee_pose()
+            except RobotStateReadError as e:
+                print(f"[CTRL] skip action: {e}")
+                time.sleep(max(0.0, DT_CTRL - (time.perf_counter() - t0)))
+                continue
+            if not use_action_rotation:
+                act_vec = act_vec.copy()
+                act_vec[3:6] = 0.0
+            interp.update(act_vec, current_pose, t0)
             last_applied_ts = act_ts
 
             if debug:
@@ -843,7 +1141,12 @@ def control_loop(
         wp = interp.waypoint(t0)
         if wp is not None:
             wp_xyz, wp_R, grip = wp
-            cur = robot.get_ee_pose()
+            try:
+                cur = robot.get_ee_pose()
+            except RobotStateReadError as e:
+                print(f"[CTRL] skip servo: {e}")
+                time.sleep(max(0.0, DT_CTRL - (time.perf_counter() - t0)))
+                continue
             safe_xyz, safe_R = clip_step(cur.xyz, wp_xyz, cur.R, wp_R)
             robot.servo_ee_pose(safe_xyz, safe_R, duration=DT_CTRL)
             robot.set_gripper(1.0 if grip > GRIPPER_CLOSE_TH else 0.0)
@@ -907,13 +1210,27 @@ def main() -> None:
     parser.add_argument("--calibration_json",  type=str, default=None,
                         help='可选, JSON 文件. 形如 {"J1": {"direction": -1, "homing_offset": 0.0}, ...} '
                              '覆盖 ElA3RobstrideRobot.DEFAULT_CALIBRATION')
-    parser.add_argument("--kp",           type=float, default=10.0)
-    parser.add_argument("--kd",           type=float, default=1.0)
-    # 相机
+    parser.add_argument("--kp",           type=float, default=40.0)
+    parser.add_argument("--kd",           type=float, default=5.0)
+    # 相机 (RealSense 主视角)
     parser.add_argument("--cam_width",    type=int, default=640)
     parser.add_argument("--cam_height",   type=int, default=480)
     parser.add_argument("--cam_fps",      type=int, default=30)
     parser.add_argument("--cam_serial",   type=str, default=None)
+    # 末端 USB 相机 (腕视角). 训练时和 RealSense 水平拼接后喂给 VLA.
+    # 默认开启; 若没接 USB 可加 --no_usb_cam 退回单相机模式 (注意: 和训练分布不一致, 仅用来调试).
+    parser.add_argument("--no_usb_cam",    action="store_true",
+                        help="禁用末端 USB 相机, 只用 RealSense (会偏离训练分布, 仅调试)")
+    parser.add_argument("--usb_device",    type=int, default=0,
+                        help="USB 相机 V4L2 设备号, 一般 /dev/video<N> 的 N (用 v4l2-ctl --list-devices 确认)")
+    parser.add_argument("--usb_width",     type=int, default=640)
+    parser.add_argument("--usb_height",    type=int, default=480)
+    parser.add_argument("--usb_fps",       type=int, default=30)
+    parser.add_argument("--usb_fourcc",    type=str, default="MJPG",
+                        help="V4L2 像素格式. MJPG 带宽友好, USB2.0 上 30fps@640x480 必备")
+    parser.add_argument("--swap_cameras",  action="store_true",
+                        help="把拼接顺序反过来 (USB 左, RealSense 右). 默认 RealSense 左, USB 右; "
+                             "必须和训练数据约定一致, 不一致模型会乱")
     # 演习模式: 不真接硬件, 只验证模型推理和控制链路
     parser.add_argument("--dry_run",      action="store_true",
                         help="不连真实机械臂和相机, 用 dummy 代替, 主要用来 sanity check")
@@ -945,9 +1262,13 @@ def main() -> None:
     if args.dry_run:
         print("[INFO] dry-run 模式, 使用 dummy 相机 / 机械臂")
 
+        # dummy 输出和真实管线一致:
+        # 双相机: DualCamera 输出 (224, 224); 单相机: (480, 640)
+        dummy_H, dummy_W = (VLA_IMG_SIZE, VLA_IMG_SIZE) if not args.no_usb_cam else (CAM_HEIGHT, CAM_WIDTH)
+
         class _DummyCam(CameraInterface):
             def read(self):
-                return np.random.randint(0, 255, (VLA_IMG_SIZE, VLA_IMG_SIZE, 3), dtype=np.uint8), time.time()
+                return np.random.randint(0, 255, (dummy_H, dummy_W, 3), dtype=np.uint8), time.time()
 
         class _DummyRobot(RobotInterface):
             def __init__(self):
@@ -971,10 +1292,26 @@ def main() -> None:
             with open(args.calibration_json, "r") as f:
                 calibration = json.load(f)
 
-        cam = RealSenseD430Camera(
+        rs_cam = RealSenseD430Camera(
             width=args.cam_width, height=args.cam_height, fps=args.cam_fps,
-            serial=args.cam_serial, target_size=VLA_IMG_SIZE,
+            serial=args.cam_serial,
         )
+        if args.no_usb_cam:
+            print(f"[WARN] --no_usb_cam: 只用 RealSense, 输入是 {CAM_HEIGHT}x{CAM_WIDTH} 单图. "
+                  f"训练数据是双相机各自resize再拼接的 {VLA_IMG_SIZE}x{VLA_IMG_SIZE}, "
+                  f"这里和训练分布不一致, 仅供 sanity check.")
+            cam = rs_cam
+        else:
+            usb_cam = USBCamera(
+                device=args.usb_device,
+                width=args.usb_width, height=args.usb_height, fps=args.usb_fps,
+                fourcc=args.usb_fourcc,
+            )
+            cam = DualCamera(primary=rs_cam, secondary=usb_cam, swap=args.swap_cameras)
+            side_left, side_right = ("USB", "RealSense") if args.swap_cameras else ("RealSense", "USB")
+            print(f"[INFO] DualCamera 已启用: 左={side_left} 右={side_right}, "
+                  f"各路独立resize→{VLA_IMG_SIZE}x{VLA_IMG_SIZE}→半宽拼接→{VLA_IMG_SIZE}x{VLA_IMG_SIZE}")
+
         robot = ElA3RobstrideRobot(
             urdf_path=args.urdf_path,
             can_channel=args.can_channel,

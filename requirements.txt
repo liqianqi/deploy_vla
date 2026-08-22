@@ -31,6 +31,7 @@ tokenizers==0.19.1
 # accelerate 0.27.2 与 transformers 4.40.1 兼容，单卡 dispatch_model 不会触发
 # bitsandbytes 量化模型禁止的 `.to(device)` 行为
 accelerate==0.27.2
+peft==0.10.0
 safetensors==0.7.0
 huggingface_hub==0.36.2
 hf-xet==1.4.3
@@ -63,6 +64,8 @@ psutil==7.2.2
 # ---- 实机部署（deploy_runtime.py）用 ------------------------------------
 # RealSense D430/D435/D400 系列相机 Python 绑定
 pyrealsense2==2.55.1.6486
+# 末端 USB 相机 (UVC) 抓帧, 走 V4L2; opencv-python 自带 ffmpeg/MJPG 解码
+opencv-python==4.10.0.84
 # Robstride 电机走 socket-CAN
 python-can==4.4.2
 # 从 URDF 做 FK/IK（EL-A3 6-DoF 求解）
